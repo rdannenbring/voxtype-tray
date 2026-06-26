@@ -1,8 +1,8 @@
-# voxtype-tray
+# voxtype-hyprland-overlay-tray
 
-A system-tray controller for [VoxType](https://github.com/peteonrails/voxtype) — control the dictation daemon and see when it's listening, from any tray.
+The companion system-tray controller for [voxtype-hyprland-overlay](https://github.com/rdannenbring/voxtype-hyprland-overlay) — control the [VoxType](https://github.com/peteonrails/voxtype) daemon and see when it's listening, and toggle the overlay's features, right from your bar. (It also works fine on its own, without the overlay.)
 
-It's a native **StatusNotifierItem** (D-Bus, not libayatana), so it works in any SNI-capable bar — **Waybar** (`tray` module), **Quickshell/DMS**, KDE, nwg-panel, etc. — on any compositor. Nothing here is Hyprland-specific.
+It's a native **StatusNotifierItem** (D-Bus, not libayatana), so it works in any SNI-capable bar — **Waybar** (`tray` module), **Quickshell/DMS**, KDE, nwg-panel, etc. — on any compositor. The tray itself isn't Hyprland-specific; the name reflects its companion overlay.
 
 - **Daemon control** — status, start / stop / restart, settings, logs
 - **Recording indicator** — the icon pulses/lights up while you're recording or transcribing (a subtle alternative to an on-screen overlay)
@@ -24,8 +24,8 @@ sudo pacman -S python-gobject
 ## Install
 
 ```bash
-git clone https://github.com/rdannenbring/voxtype-tray
-cd voxtype-tray
+git clone https://github.com/rdannenbring/voxtype-hyprland-overlay-tray
+cd voxtype-hyprland-overlay-tray
 bash install.sh
 ```
 
