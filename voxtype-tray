@@ -1,0 +1,798 @@
+#!/usr/bin/env python3
+"""Native StatusNotifierItem tray controller for VoxType + this overlay addon.
+
+A standalone, optional tray icon for any SNI-compatible bar (Quickshell/DMS,
+Waybar, KDE, nwg-panel, ...). Implemented directly over D-Bus (not libayatana)
+so left-click activates instead of only opening the menu.
+
+  * left-click   -> Settings (voxtype configure)
+  * middle-click -> View Logs
+  * right-click  -> menu: service control, settings, logs, UI/Audio toggles,
+                    optional engine switch, quit
+
+VoxType itself is the `voxtype.service` systemd *user* unit; this tray only
+controls it. Quitting the tray removes the icon — the daemon keeps running.
+
+The "Custom UI / Audio" toggles flip the enable flags in this addon's
+config.sh (default ~/.config/voxtype-overlay/config.sh). voxtype-toggle.sh
+re-reads that file on every keypress, so changes take effect on the next
+recording — no restart needed (except the built-in OSD, which is re-synced).
+
+Set VOXTYPE_TRAY_DEBUG=/path/to/file to log actions instead of executing.
+"""
+import os
+import re
+import shutil
+import subprocess
+
+import gi
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import GLib, Gio, GdkPixbuf  # noqa: E402
+
+HOME = os.path.expanduser("~")
+SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+UNIT = "voxtype.service"
+DAEMON_CONFIG = f"{HOME}/.config/voxtype/config.toml"
+STATE_FILE = os.environ.get("VOXTYPE_STATE_FILE") or os.path.join(
+    os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "voxtype", "state")
+
+# Recording indicator: pulse/light up the tray icon while recording or
+# transcribing (a subtle alternative to the full-screen overlay).
+INDICATOR_TICK_MS = 180
+INDICATOR_STATES = ("recording", "transcribing")
+PULSE_MULTS = (1.0, 0.9, 0.78, 0.66, 0.55, 0.66, 0.78, 0.9)  # alpha ping-pong
+# The tray's OWN settings (recording indicator, …) — independent of the overlay.
+TRAY_CONFIG = os.environ.get(
+    "VOXTYPE_TRAY_CONFIG", f"{HOME}/.config/voxtype-tray/config.sh")
+# The overlay addon's config — the tray only reads/writes this for the optional
+# UI/Audio toggles, and only when the overlay is installed.
+OVERLAY_CONFIG = os.environ.get(
+    "VOXTYPE_OVERLAY_CONFIG", f"{HOME}/.config/voxtype-overlay/config.sh")
+
+# Optional, personal engine-switch scripts. Engine items only show if present.
+USE_WHISPER = f"{HOME}/.config/voxtype/use-whisper.sh"
+USE_PARAKEET = f"{HOME}/.config/voxtype/use-parakeet.sh"
+
+# OSD re-sync script (built-in waveform); searched in a few likely spots.
+OSD_SYNC_CANDIDATES = [
+    f"{SCRIPT_DIR}/voxtype-osd-sync.sh",
+    f"{HOME}/voxtype-hyprland-overlay/voxtype-osd-sync.sh",
+    f"{HOME}/.config/voxtype-overlay/voxtype-osd-sync.sh",
+]
+
+
+def find_icon():
+    for p in (f"{SCRIPT_DIR}/voxtype-tray.png",
+              f"{HOME}/.local/share/voxtype/voxtype-tray.png",
+              f"{HOME}/.local/share/voxtype-overlay/voxtype-tray.png"):
+        if os.path.exists(p):
+            return p
+    return f"{SCRIPT_DIR}/voxtype-tray.png"
+
+
+ICON_PATH = find_icon()
+
+PID = os.getpid()
+SNI_BUS_NAME = f"org.kde.StatusNotifierItem-{PID}-1"
+SNI_PATH = "/StatusNotifierItem"
+MENU_PATH = "/MenuBar"
+WATCHER = "org.kde.StatusNotifierWatcher"
+WATCHER_PATH = "/StatusNotifierWatcher"
+
+DEBUG = os.environ.get("VOXTYPE_TRAY_DEBUG")
+
+STATES = {
+    "active":       ("Running",    "●"),
+    "activating":   ("Starting…",  "◐"),
+    "deactivating": ("Stopping…",  "◐"),
+    "reloading":    ("Reloading…", "◐"),
+    "inactive":     ("Stopped",    "○"),
+    "failed":       ("Failed",     "⚠"),
+}
+
+# Overlay config flags exposed as toggles. OSD is special (needs re-sync).
+UI_FLAGS = [
+    ("OVERLAY_ENABLED",      "Overlay"),
+    ("AUDIO_ENABLED",        "Beeps"),
+    ("DUCK_ENABLED",         "Ducking"),
+    ("BORDER_ENABLED",       "Window border"),
+    ("VOXTYPE_OSD_ENABLED",  "Built-in OSD"),
+]
+# Master switch flips these together (OSD excluded — different apply path).
+MASTER_FLAGS = ["OVERLAY_ENABLED", "AUDIO_ENABLED",
+                "DUCK_ENABLED", "BORDER_ENABLED"]
+
+# Stable menu ids
+ID_STATUS, ID_START, ID_STOP, ID_RESTART = 1, 3, 4, 5
+ID_SETTINGS, ID_LOGS = 7, 8
+ID_MASTER, ID_EDITCFG = 10, 29
+ID_FLAG_BASE = 21                 # 21..25 -> UI_FLAGS rows
+ID_WHISPER, ID_PARAKEET, ID_QUIT = 40, 41, 50
+ID_TRAY_INDICATOR, ID_EDIT_TRAY = 60, 61
+ID_HDR_VOX, ID_HDR_TRAY, ID_HDR_OVERLAY = 100, 101, 102  # section headers (disabled)
+
+SNI_XML = """
+<node>
+ <interface name="org.kde.StatusNotifierItem">
+  <property name="Category" type="s" access="read"/>
+  <property name="Id" type="s" access="read"/>
+  <property name="Title" type="s" access="read"/>
+  <property name="Status" type="s" access="read"/>
+  <property name="WindowId" type="u" access="read"/>
+  <property name="IconName" type="s" access="read"/>
+  <property name="IconThemePath" type="s" access="read"/>
+  <property name="IconPixmap" type="a(iiay)" access="read"/>
+  <property name="OverlayIconName" type="s" access="read"/>
+  <property name="AttentionIconName" type="s" access="read"/>
+  <property name="AttentionMovieName" type="s" access="read"/>
+  <property name="ToolTip" type="(sa(iiay)ss)" access="read"/>
+  <property name="ItemIsMenu" type="b" access="read"/>
+  <property name="Menu" type="o" access="read"/>
+  <method name="ContextMenu"><arg type="i" name="x" direction="in"/><arg type="i" name="y" direction="in"/></method>
+  <method name="Activate"><arg type="i" name="x" direction="in"/><arg type="i" name="y" direction="in"/></method>
+  <method name="SecondaryActivate"><arg type="i" name="x" direction="in"/><arg type="i" name="y" direction="in"/></method>
+  <method name="Scroll"><arg type="i" name="delta" direction="in"/><arg type="s" name="orientation" direction="in"/></method>
+  <signal name="NewTitle"/>
+  <signal name="NewIcon"/>
+  <signal name="NewAttentionIcon"/>
+  <signal name="NewOverlayIcon"/>
+  <signal name="NewToolTip"/>
+  <signal name="NewStatus"><arg type="s" name="status"/></signal>
+ </interface>
+</node>
+"""
+
+DBUSMENU_XML = """
+<node>
+ <interface name="com.canonical.dbusmenu">
+  <property name="Version" type="u" access="read"/>
+  <property name="Status" type="s" access="read"/>
+  <property name="TextDirection" type="s" access="read"/>
+  <property name="IconThemePath" type="as" access="read"/>
+  <method name="GetLayout">
+   <arg type="i" name="parentId" direction="in"/>
+   <arg type="i" name="recursionDepth" direction="in"/>
+   <arg type="as" name="propertyNames" direction="in"/>
+   <arg type="u" name="revision" direction="out"/>
+   <arg type="(ia{sv}av)" name="layout" direction="out"/>
+  </method>
+  <method name="GetGroupProperties">
+   <arg type="ai" name="ids" direction="in"/>
+   <arg type="as" name="propertyNames" direction="in"/>
+   <arg type="a(ia{sv})" name="properties" direction="out"/>
+  </method>
+  <method name="GetProperty">
+   <arg type="i" name="id" direction="in"/>
+   <arg type="s" name="name" direction="in"/>
+   <arg type="v" name="value" direction="out"/>
+  </method>
+  <method name="Event">
+   <arg type="i" name="id" direction="in"/>
+   <arg type="s" name="eventId" direction="in"/>
+   <arg type="v" name="data" direction="in"/>
+   <arg type="u" name="timestamp" direction="in"/>
+  </method>
+  <method name="EventGroup">
+   <arg type="a(isvu)" name="events" direction="in"/>
+   <arg type="ai" name="idErrors" direction="out"/>
+  </method>
+  <method name="AboutToShow">
+   <arg type="i" name="id" direction="in"/>
+   <arg type="b" name="needUpdate" direction="out"/>
+  </method>
+  <method name="AboutToShowGroup">
+   <arg type="ai" name="ids" direction="in"/>
+   <arg type="ai" name="updatesNeeded" direction="out"/>
+   <arg type="ai" name="idErrors" direction="out"/>
+  </method>
+  <signal name="ItemsPropertiesUpdated"><arg type="a(ia{sv})" name="updatedProps"/><arg type="a(ias)" name="removedProps"/></signal>
+  <signal name="LayoutUpdated"><arg type="u" name="revision"/><arg type="i" name="parent"/></signal>
+  <signal name="ItemActivationRequested"><arg type="i" name="id"/><arg type="u" name="timestamp"/></signal>
+ </interface>
+</node>
+"""
+
+
+def sysctl(*args):
+    return subprocess.run(["systemctl", "--user", *args],
+                          capture_output=True, text=True)
+
+
+def active_state():
+    return sysctl("is-active", UNIT).stdout.strip() or "unknown"
+
+
+def current_engine():
+    try:
+        with open(DAEMON_CONFIG) as fh:
+            for line in fh:
+                s = line.strip()
+                if s.startswith("engine") and "=" in s:
+                    return s.split("=", 1)[1].strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return "?"
+
+
+def overlay_config_exists():
+    return os.path.exists(OVERLAY_CONFIG)
+
+
+def read_flag(var, path=OVERLAY_CONFIG):
+    """Return True/False for a `VAR=true|false` line, or None if absent."""
+    try:
+        for line in open(path):
+            head = line.split("#", 1)[0]
+            if re.match(r'\s*' + re.escape(var) + r'\s*=', head):
+                val = head.split("=", 1)[1].strip().strip('"').strip("'").lower()
+                return val in ("1", "true", "yes", "on")
+    except OSError:
+        return None
+    return None
+
+
+def set_flag(var, value, path=OVERLAY_CONFIG):
+    """Rewrite (or append) `VAR=true|false`, preserving any trailing comment."""
+    val = "true" if value else "false"
+    try:
+        lines = open(path).read().splitlines(keepends=True)
+    except OSError:
+        return False
+    pat = re.compile(r'^(\s*)' + re.escape(var) + r'\s*=([^#\n]*)(#.*)?$')
+    done = False
+    for i, ln in enumerate(lines):
+        m = pat.match(ln)
+        if m:
+            comment = ("  " + m.group(3)) if m.group(3) else ""
+            lines[i] = f"{m.group(1)}{var}={val}{comment}\n"
+            done = True
+            break
+    if not done:
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
+        lines.append(f"{var}={val}\n")
+    with open(path, "w") as fh:
+        fh.writelines(lines)
+    return True
+
+
+def pick_terminal():
+    for t in (os.environ.get("TERMINAL"), "ghostty", "alacritty", "kitty",
+              "foot", "wezterm", "konsole", "gnome-terminal", "xterm"):
+        if t and shutil.which(t):
+            return t
+    return None
+
+
+def run_in_terminal(cmd, wm_class=None):
+    """Run `cmd` (a shell string) in a detected terminal via the `-e` form."""
+    term = pick_terminal()
+    if not term:
+        subprocess.Popen(["notify-send", "-a", "VoxType", "VoxType",
+                          "No terminal emulator found."])
+        return
+    inner = ["bash", "-lc", cmd]
+    if term == "ghostty":
+        argv = ["ghostty"] + ([f"--class={wm_class}"] if wm_class else []) + ["-e"] + inner
+    elif term == "alacritty":
+        argv = ["alacritty"] + (["--class", wm_class] if wm_class else []) + ["-e"] + inner
+    elif term == "kitty":
+        argv = ["kitty"] + (["--class", wm_class] if wm_class else []) + inner
+    elif term == "foot":
+        argv = ["foot"] + (["--app-id", wm_class] if wm_class else []) + inner
+    elif term == "wezterm":
+        argv = ["wezterm", "start"] + (["--class", wm_class] if wm_class else []) + ["--"] + inner
+    else:
+        argv = [term, "-e"] + inner
+    subprocess.Popen(argv, start_new_session=True)
+
+
+def load_pixmap():
+    pb = GdkPixbuf.Pixbuf.new_from_file(ICON_PATH)
+    pb = pb.scale_simple(32, 32, GdkPixbuf.InterpType.BILINEAR)
+    if not pb.get_has_alpha():
+        pb = pb.add_alpha(False, 0, 0, 0)
+    w, h = pb.get_width(), pb.get_height()
+    stride, nch = pb.get_rowstride(), pb.get_n_channels()
+    src = pb.get_pixels()
+    out = bytearray(w * h * 4)
+    i = 0
+    for y in range(h):
+        row = y * stride
+        for x in range(w):
+            p = row + x * nch
+            r, g, b = src[p], src[p + 1], src[p + 2]
+            a = src[p + 3] if nch == 4 else 255
+            out[i], out[i + 1], out[i + 2], out[i + 3] = a, r, g, b
+            i += 4
+    return [(w, h, bytes(out))]
+
+
+def cfg_value(var, default=None, path=OVERLAY_CONFIG):
+    """Read a raw string value for `var` from a config.sh file.
+
+    Handles quoted values that contain '#' (e.g. hex colors) — only an
+    unquoted value has a trailing '# comment' stripped.
+    """
+    try:
+        for line in open(path):
+            s = line.strip()
+            if re.match(r'^' + re.escape(var) + r'\s*=', s):
+                val = s.split("=", 1)[1].strip()
+                q = re.match(r'^"([^"]*)"|^\'([^\']*)\'', val)
+                if q:
+                    return q.group(1) if q.group(1) is not None else q.group(2)
+                return val.split("#", 1)[0].strip()
+    except OSError:
+        pass
+    return default
+
+
+def active_rgb():
+    raw = (cfg_value("TRAY_ACTIVE_COLOR", "#ff4d4d", TRAY_CONFIG)
+           or "#ff4d4d").lstrip("#")
+    try:
+        return (int(raw[0:2], 16), int(raw[2:4], 16), int(raw[4:6], 16))
+    except (ValueError, IndexError):
+        return (255, 77, 77)
+
+
+def build_active_frames(rgb):
+    """The mic silhouette filled with `rgb`, at the PULSE_MULTS alpha levels —
+    a set of IconPixmap frames cycled while recording to make it pulse/glow."""
+    pb = GdkPixbuf.Pixbuf.new_from_file(ICON_PATH).scale_simple(
+        32, 32, GdkPixbuf.InterpType.BILINEAR)
+    if not pb.get_has_alpha():
+        pb = pb.add_alpha(False, 0, 0, 0)
+    w, h = pb.get_width(), pb.get_height()
+    stride, nch = pb.get_rowstride(), pb.get_n_channels()
+    src = pb.get_pixels()
+    r, g, b = rgb
+    frames = []
+    for mult in PULSE_MULTS:
+        out = bytearray(w * h * 4)
+        i = 0
+        for y in range(h):
+            row = y * stride
+            for x in range(w):
+                a = src[row + x * nch + 3] if nch == 4 else 255
+                out[i], out[i + 1], out[i + 2], out[i + 3] = int(a * mult), r, g, b
+                i += 4
+        frames.append([(w, h, bytes(out))])
+    return frames
+
+
+class Tray:
+    def __init__(self, loop):
+        self.loop = loop
+        self.state = active_state()
+        self.engine = current_engine()
+        self.revision = 1
+        self.idle_pixmap = load_pixmap()
+        self.pixmap = self.idle_pixmap
+        self.has_engine_scripts = (os.path.exists(USE_WHISPER)
+                                   and os.path.exists(USE_PARAKEET))
+
+        # Recording indicator (pulse the icon while recording/transcribing).
+        # Frames are always built and the timer always runs; self.indicator is a
+        # runtime flag so the menu toggle takes effect live.
+        self._recording = False
+        self._vox_state = ""
+        self._frame = 0
+        self.active_frames = []
+        self.indicator = read_flag(
+            "TRAY_RECORDING_INDICATOR", TRAY_CONFIG) is not False
+        try:
+            self.active_frames = build_active_frames(active_rgb())
+        except Exception:
+            self.active_frames = []
+
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+
+        sni_info = Gio.DBusNodeInfo.new_for_xml(SNI_XML).interfaces[0]
+        menu_info = Gio.DBusNodeInfo.new_for_xml(DBUSMENU_XML).interfaces[0]
+        self.bus.register_object(SNI_PATH, sni_info, self.sni_method,
+                                 self.sni_get_prop, None)
+        self.bus.register_object(MENU_PATH, menu_info, self.menu_method,
+                                 self.menu_get_prop, None)
+        Gio.bus_own_name_on_connection(
+            self.bus, SNI_BUS_NAME, Gio.BusNameOwnerFlags.NONE,
+            lambda *_: self.register_with_watcher(), None)
+        Gio.bus_watch_name_on_connection(
+            self.bus, WATCHER, Gio.BusNameWatcherFlags.NONE,
+            lambda *_: self.register_with_watcher(), None)
+        GLib.timeout_add_seconds(3, self.poll)
+        if self.active_frames:
+            GLib.timeout_add(INDICATOR_TICK_MS, self._indicator_tick)
+
+    def register_with_watcher(self):
+        try:
+            self.bus.call_sync(
+                WATCHER, WATCHER_PATH, WATCHER, "RegisterStatusNotifierItem",
+                GLib.Variant("(s)", (SNI_BUS_NAME,)),
+                None, Gio.DBusCallFlags.NONE, 2000, None)
+        except GLib.Error:
+            pass
+
+    # ---- status polling ----
+    def poll(self):
+        st, eng = active_state(), current_engine()
+        if st != self.state or eng != self.engine:
+            self.state, self.engine = st, eng
+            self.bump_layout()
+            self.bus.emit_signal(None, SNI_PATH, "org.kde.StatusNotifierItem",
+                                 "NewToolTip", None)
+        return True
+
+    def bump_layout(self):
+        self.revision += 1
+        self.bus.emit_signal(
+            None, MENU_PATH, "com.canonical.dbusmenu", "LayoutUpdated",
+            GLib.Variant("(ui)", (self.revision, 0)))
+
+    # ---- recording indicator (icon pulse while recording/transcribing) ----
+    @staticmethod
+    def _read_vox_state():
+        try:
+            with open(STATE_FILE) as fh:
+                return fh.read().strip().lower()
+        except OSError:
+            return ""
+
+    def _new_icon(self):
+        self.bus.emit_signal(None, SNI_PATH, "org.kde.StatusNotifierItem",
+                             "NewIcon", None)
+
+    def _new_tooltip(self):
+        self.bus.emit_signal(None, SNI_PATH, "org.kde.StatusNotifierItem",
+                             "NewToolTip", None)
+
+    def _indicator_tick(self):
+        if not self.indicator:
+            if self._recording:        # was animating, now disabled → reset
+                self._recording, self._frame = False, 0
+                self.pixmap = self.idle_pixmap
+                self._new_icon()
+                self._new_tooltip()
+            return True
+        st = self._read_vox_state()
+        if st in INDICATOR_STATES:
+            self._frame = (self._frame + 1) % len(self.active_frames)
+            self.pixmap = self.active_frames[self._frame]
+            self._new_icon()
+            if not self._recording or st != self._vox_state:
+                self._recording, self._vox_state = True, st
+                self._new_tooltip()
+        elif self._recording:
+            # recording/transcribing just ended → back to the idle icon
+            self._recording, self._vox_state, self._frame = False, st, 0
+            self.pixmap = self.idle_pixmap
+            self._new_icon()
+            self._new_tooltip()
+        return True
+
+    def tooltip_desc(self):
+        if self._recording:
+            return ("Transcribing…" if self._vox_state == "transcribing"
+                    else "Recording…")
+        label, _ = STATES.get(self.state, (self.state.capitalize(), ""))
+        return f"{label}  ·  engine: {self.engine}"
+
+    # ---- menu model (flat, with section-header labels) ----
+    @staticmethod
+    def _header(item_id, text):
+        return {"id": item_id, "label": text, "enabled": False, "header": True}
+
+    def menu_tree(self):
+        st = self.state
+        running = st == "active"
+        busy = st in ("activating", "deactivating", "reloading")
+        label, dot = STATES.get(st, (st.capitalize(), "○"))
+        eng = self.engine
+
+        # ── VoxType ──
+        items = [
+            self._header(ID_HDR_VOX, "VoxType"),
+            {"id": ID_STATUS, "label": f"   {dot}  {label}  ·  {eng}",
+             "enabled": False},
+            {"id": ID_START, "label": "Start",
+             "enabled": (not running and not busy)},
+            {"id": ID_STOP, "label": "Stop",
+             "enabled": ((running or st == "failed") and not busy)},
+            {"id": ID_RESTART, "label": "Restart", "enabled": (not busy)},
+            {"id": ID_SETTINGS, "label": "Settings…", "enabled": True},
+            {"id": ID_LOGS, "label": "View Logs", "enabled": True},
+        ]
+        if self.has_engine_scripts:
+            items += [
+                {"id": ID_WHISPER,
+                 "label": ("● " if eng == "whisper" else "   ")
+                 + "Use Whisper (CUDA)", "enabled": eng != "whisper"},
+                {"id": ID_PARAKEET,
+                 "label": ("● " if eng == "parakeet" else "   ")
+                 + "Use Parakeet (CPU)", "enabled": eng != "parakeet"},
+            ]
+
+        # ── Tray ──
+        items += [
+            {"id": 200, "sep": True},
+            self._header(ID_HDR_TRAY, "Tray"),
+            {"id": ID_TRAY_INDICATOR, "label": "Recording indicator",
+             "checked": bool(self.indicator)},
+            {"id": ID_EDIT_TRAY, "label": "Edit tray settings…",
+             "enabled": True},
+        ]
+
+        # ── Overlay ── (only if the overlay addon is installed)
+        if overlay_config_exists():
+            master_on = all(read_flag(f) for f in MASTER_FLAGS)
+            items += [
+                {"id": 201, "sep": True},
+                self._header(ID_HDR_OVERLAY, "Overlay"),
+                {"id": ID_MASTER, "label": "All UI/Audio (except OSD)",
+                 "checked": master_on},
+            ]
+            for n, (var, lbl) in enumerate(UI_FLAGS):
+                cur = read_flag(var)
+                items.append({"id": ID_FLAG_BASE + n, "label": "   " + lbl,
+                              "checked": bool(cur), "enabled": cur is not None})
+            items.append({"id": ID_EDITCFG, "label": "Edit overlay settings…",
+                          "enabled": True})
+
+        items += [
+            {"id": 202, "sep": True},
+            {"id": ID_QUIT, "label": "Quit Tray", "enabled": True},
+        ]
+        return items
+
+    def flat_items(self):
+        flat = {}
+
+        def walk(items):
+            for it in items:
+                flat[it["id"]] = it
+                if it.get("children"):
+                    walk(it["children"])
+        walk(self.menu_tree())
+        return flat
+
+    def item_props(self, it):
+        if it.get("sep"):
+            return {"type": GLib.Variant("s", "separator"),
+                    "enabled": GLib.Variant("b", False),
+                    "visible": GLib.Variant("b", True)}
+        props = {"label": GLib.Variant("s", it["label"]),
+                 "enabled": GLib.Variant("b", it.get("enabled", True)),
+                 "visible": GLib.Variant("b", True)}
+        if "checked" in it:
+            props["toggle-type"] = GLib.Variant("s", "checkmark")
+            props["toggle-state"] = GLib.Variant("i", 1 if it["checked"] else 0)
+        if it.get("children"):
+            props["children-display"] = GLib.Variant("s", "submenu")
+        return props
+
+    def layout_of(self, it):
+        children = [self.layout_of(c) for c in it.get("children", [])]
+        return GLib.Variant("(ia{sv}av)", (it["id"], self.item_props(it),
+                                           children))
+
+    def layout_root(self):
+        children = [self.layout_of(it) for it in self.menu_tree()]
+        return GLib.Variant("(ia{sv}av)",
+                            (0, {"children-display": GLib.Variant("s", "submenu")},
+                             children))
+
+    def layout_for(self, parent_id):
+        if parent_id == 0:
+            return self.layout_root()
+        node = self.flat_items().get(parent_id)
+        return self.layout_of(node) if node else self.layout_root()
+
+    # ---- actions ----
+    def notify(self, body):
+        if DEBUG:
+            return
+        subprocess.Popen(["notify-send", "-a", "VoxType", "VoxType", body])
+
+    def run_osd_sync(self):
+        for c in OSD_SYNC_CANDIDATES:
+            if os.path.exists(c):
+                subprocess.run(["bash", c], capture_output=True)
+                return True
+        return False
+
+    def _edit_config(self, path, sample=None):
+        """Open a config file in the user's editor, seeding it from a repo
+        sample (e.g. config-tray.sh) if it doesn't exist yet."""
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            if not os.path.exists(path) and sample:
+                src = os.path.join(SCRIPT_DIR, sample)
+                if os.path.exists(src):
+                    shutil.copy(src, path)
+        except OSError:
+            pass
+        editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "nano"
+        run_in_terminal(f"{editor} {path}", wm_class="voxtype")
+
+    def dispatch(self, item_id):
+        if DEBUG:
+            with open(DEBUG, "a") as fh:
+                fh.write(f"{item_id}\n")
+            if item_id == ID_QUIT:
+                self.loop.quit()
+            return
+
+        # --- UI/Audio per-feature toggles ---
+        if ID_FLAG_BASE <= item_id < ID_FLAG_BASE + len(UI_FLAGS):
+            var, lbl = UI_FLAGS[item_id - ID_FLAG_BASE]
+            cur = read_flag(var)
+            if cur is None:
+                return
+            set_flag(var, not cur)
+            if var == "VOXTYPE_OSD_ENABLED":
+                synced = self.run_osd_sync()
+                sysctl("restart", UNIT)
+                self.notify(f"Built-in OSD {'on' if not cur else 'off'}"
+                            + ("" if synced else " (run install to apply)"))
+            else:
+                self.notify(f"{lbl} {'on' if not cur else 'off'}")
+            self.bump_layout()
+            return
+
+        if item_id == ID_MASTER:
+            master_on = all(read_flag(f) for f in MASTER_FLAGS)
+            for f in MASTER_FLAGS:
+                set_flag(f, not master_on)
+            self.notify("Custom UI/Audio " + ("off" if master_on else "on"))
+            self.bump_layout()
+            return
+
+        if item_id == ID_EDITCFG:
+            self._edit_config(OVERLAY_CONFIG)
+            return
+
+        # --- Tray section ---
+        if item_id == ID_TRAY_INDICATOR:
+            cur = self.indicator
+            set_flag("TRAY_RECORDING_INDICATOR", not cur, TRAY_CONFIG)
+            self.indicator = not cur
+            if cur and self._recording:        # turned off mid-recording
+                self._recording, self._frame = False, 0
+                self.pixmap = self.idle_pixmap
+                self._new_icon()
+                self._new_tooltip()
+            self.notify("Recording indicator " + ("off" if cur else "on"))
+            self.bump_layout()
+            return
+
+        if item_id == ID_EDIT_TRAY:
+            self._edit_config(TRAY_CONFIG, sample="config-tray.sh")
+            return
+
+        # --- service / misc ---
+        if item_id == ID_START:
+            sysctl("start", UNIT); self.notify("Starting VoxType…")
+        elif item_id == ID_STOP:
+            sysctl("stop", UNIT); self.notify("Stopping VoxType…")
+        elif item_id == ID_RESTART:
+            sysctl("restart", UNIT); self.notify("Restarting VoxType…")
+        elif item_id == ID_SETTINGS:
+            run_in_terminal("voxtype configure", wm_class="voxtype")
+        elif item_id == ID_LOGS:
+            run_in_terminal(f"journalctl --user -u {UNIT} -n 200 -f")
+        elif item_id == ID_WHISPER:
+            subprocess.Popen(["bash", USE_WHISPER], start_new_session=True)
+            self.notify("Switching to Whisper (CUDA)…")
+        elif item_id == ID_PARAKEET:
+            subprocess.Popen(["bash", USE_PARAKEET], start_new_session=True)
+            self.notify("Switching to Parakeet (CPU)…")
+        elif item_id == ID_QUIT:
+            self.loop.quit()
+            return
+        GLib.timeout_add(900, self.poll)
+
+    # ---- SNI handlers ----
+    def sni_method(self, conn, sender, path, iface, method, params, inv):
+        # Left-click (Activate) intentionally does nothing — use right-click for
+        # the menu. Middle-click still opens logs.
+        if method == "SecondaryActivate":
+            self.dispatch(ID_LOGS)
+        inv.return_value(None)
+
+    def sni_get_prop(self, conn, sender, path, iface, prop):
+        if prop == "Category":
+            return GLib.Variant("s", "ApplicationStatus")
+        if prop == "Id":
+            return GLib.Variant("s", "voxtype")
+        if prop == "Title":
+            return GLib.Variant("s", "VoxType")
+        if prop == "Status":
+            return GLib.Variant("s", "Active")
+        if prop == "WindowId":
+            return GLib.Variant("u", 0)
+        if prop in ("IconName", "IconThemePath", "OverlayIconName",
+                    "AttentionIconName", "AttentionMovieName"):
+            return GLib.Variant("s", "")
+        if prop == "IconPixmap":
+            return GLib.Variant("a(iiay)", self.pixmap)
+        if prop == "ToolTip":
+            return GLib.Variant("(sa(iiay)ss)",
+                                ("", [], "VoxType", self.tooltip_desc()))
+        if prop == "ItemIsMenu":
+            return GLib.Variant("b", False)
+        if prop == "Menu":
+            return GLib.Variant("o", MENU_PATH)
+        return None
+
+    # ---- dbusmenu handlers ----
+    def menu_method(self, conn, sender, path, iface, method, params, inv):
+        if method == "GetLayout":
+            parent = params.unpack()[0]
+            inv.return_value(GLib.Variant.new_tuple(
+                GLib.Variant("u", self.revision), self.layout_for(parent)))
+        elif method == "GetGroupProperties":
+            ids = params.unpack()[0]
+            flat = self.flat_items()
+            flat[0] = {"id": 0, "children": [1]}  # root marker
+            out = []
+            wanted = ids if ids else list(flat)
+            for i in wanted:
+                if i == 0:
+                    out.append((0, {"children-display":
+                                    GLib.Variant("s", "submenu")}))
+                elif i in flat:
+                    out.append((i, self.item_props(flat[i])))
+            inv.return_value(GLib.Variant("(a(ia{sv}))", (out,)))
+        elif method == "GetProperty":
+            i, name = params.unpack()
+            it = self.flat_items().get(i, {})
+            props = self.item_props(it) if it else {}
+            inv.return_value(GLib.Variant.new_tuple(
+                props.get(name, GLib.Variant("s", ""))))
+        elif method == "Event":
+            i, event_id = params.unpack()[0], params.unpack()[1]
+            if event_id == "clicked":
+                self.dispatch(i)
+            inv.return_value(None)
+        elif method == "EventGroup":
+            for ev in params.unpack()[0]:
+                if ev[1] == "clicked":
+                    self.dispatch(ev[0])
+            inv.return_value(GLib.Variant("(ai)", ([],)))
+        elif method == "AboutToShow":
+            inv.return_value(GLib.Variant("(b)", (self.refresh_before_show(),)))
+        elif method == "AboutToShowGroup":
+            self.refresh_before_show()
+            inv.return_value(GLib.Variant("(aiai)", ([], [])))
+        else:
+            inv.return_value(None)
+
+    def refresh_before_show(self):
+        st, eng = active_state(), current_engine()
+        if st != self.state or eng != self.engine:
+            self.state, self.engine = st, eng
+            self.revision += 1
+            return True
+        return False
+
+    def menu_get_prop(self, conn, sender, path, iface, prop):
+        if prop == "Version":
+            return GLib.Variant("u", 3)
+        if prop == "Status":
+            return GLib.Variant("s", "normal")
+        if prop == "TextDirection":
+            return GLib.Variant("s", "ltr")
+        if prop == "IconThemePath":
+            return GLib.Variant("as", [])
+        return None
+
+
+def main():
+    loop = GLib.MainLoop()
+    Tray(loop)
+    loop.run()
+
+
+if __name__ == "__main__":
+    main()
