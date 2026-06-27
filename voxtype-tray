@@ -109,7 +109,25 @@ ID_MASTER, ID_EDITCFG = 10, 29
 ID_FLAG_BASE = 21                 # 21..25 -> UI_FLAGS rows
 ID_WHISPER, ID_PARAKEET, ID_QUIT = 40, 41, 50
 ID_TRAY_INDICATOR, ID_EDIT_TRAY = 60, 61
+# Output mode (VoxType [output] mode: where transcribed text lands)
+ID_OUT_MENU, ID_OUT_TYPE, ID_OUT_CLIP, ID_OUT_PASTE = 90, 91, 92, 93
+OUTPUT_MODES = [(ID_OUT_TYPE, "type", "Active window (type)"),
+                (ID_OUT_CLIP, "clipboard", "Clipboard"),
+                (ID_OUT_PASTE, "paste", "Paste (auto Ctrl+V)")]
+# Audio device pickers. SPEAKER (beep/duck output) lives in the overlay config;
+# the mic (input) is VoxType's [audio] device in config.toml.
+ID_SPK_MENU, ID_MIC_MENU = 110, 111
+ID_SPK_BASE = 400   # 400 = "auto", 401+ = output sinks      (range 400–449)
+ID_MIC_BASE = 450   # 450 = "default", 451+ = input sources  (range 450–499)
+# Meeting section (continuous meeting transcription via `voxtype meeting …`)
+ID_MTG_STATUS = 70
+ID_MTG_START, ID_MTG_START_ML, ID_MTG_START_TITLED = 71, 72, 73
+ID_MTG_PAUSE, ID_MTG_RESUME, ID_MTG_STOP = 74, 75, 76
+ID_MTG_RECENT, ID_MTG_OPEN_DIR, ID_MTG_SETTINGS = 77, 78, 79
+ID_MTG_ENABLE, ID_MTG_RECENT_EMPTY = 80, 81
+ID_MTG_DYN_BASE = 300             # per-recent-meeting rows: 300 + slot*10 + action
 ID_HDR_VOX, ID_HDR_TRAY, ID_HDR_OVERLAY = 100, 101, 102  # section headers (disabled)
+ID_HDR_MEETING = 103
 
 SNI_XML = """
 <node>
@@ -216,6 +234,98 @@ def current_engine():
 
 def overlay_config_exists():
     return os.path.exists(OVERLAY_CONFIG)
+
+
+def _toml_section_value(section, key):
+    """Return the raw string value of `key` under `[section]` in the daemon
+    config.toml, or None. A tiny line scanner — no toml parser dependency."""
+    cur = None
+    try:
+        for line in open(DAEMON_CONFIG):
+            s = line.split("#", 1)[0].strip()
+            if s.startswith("[") and s.endswith("]"):
+                cur = s[1:-1].strip()
+                continue
+            if cur == section and re.match(re.escape(key) + r'\s*=', s):
+                return s.split("=", 1)[1].strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return None
+
+
+def meeting_enabled_in_config():
+    return (_toml_section_value("meeting", "enabled") or "").lower() in (
+        "true", "1", "yes", "on")
+
+
+def set_meeting_enabled(value):
+    """Flip `[meeting] enabled = …` in config.toml, appending the section if
+    absent. Returns True on success."""
+    val = "true" if value else "false"
+    try:
+        lines = open(DAEMON_CONFIG).read().splitlines(keepends=True)
+    except OSError:
+        return False
+    in_meeting, done = False, False
+    for i, ln in enumerate(lines):
+        s = ln.split("#", 1)[0].strip()
+        if s.startswith("[") and s.endswith("]"):
+            in_meeting = s == "[meeting]"
+            continue
+        if in_meeting and re.match(r'\s*enabled\s*=', s):
+            lines[i] = re.sub(r'enabled\s*=.*', f"enabled = {val}", ln, count=1)
+            done = True
+            break
+    if not done:
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
+        lines.append(f"\n[meeting]\nenabled = {val}\n")
+    try:
+        with open(DAEMON_CONFIG, "w") as fh:
+            fh.writelines(lines)
+    except OSError:
+        return False
+    return True
+
+
+def meetings_dir():
+    sp = _toml_section_value("meeting", "storage_path")
+    if sp and sp != "auto":
+        return os.path.expanduser(sp)
+    return f"{HOME}/.local/share/voxtype/meetings"
+
+
+def current_output_mode():
+    return (_toml_section_value("output", "mode") or "type").lower()
+
+
+def set_output_mode(mode):
+    """Set `[output] mode = "<mode>"` in config.toml (a daemon restart is needed
+    for it to take effect). Returns True on success."""
+    try:
+        lines = open(DAEMON_CONFIG).read().splitlines(keepends=True)
+    except OSError:
+        return False
+    in_output, done = False, False
+    for i, ln in enumerate(lines):
+        s = ln.split("#", 1)[0].strip()
+        if s.startswith("[") and s.endswith("]"):
+            in_output = s == "[output]"
+            continue
+        if in_output and re.match(r'\s*mode\s*=', s):
+            lines[i] = re.sub(r'mode\s*=.*', f'mode = "{mode}"', ln, count=1)
+            done = True
+            break
+    if not done:
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
+        lines.append(f'\n[output]\nmode = "{mode}"\n')
+    try:
+        with open(DAEMON_CONFIG, "w") as fh:
+            fh.writelines(lines)
+    except OSError:
+        return False
+    return True
 
 
 def read_flag(var, path=OVERLAY_CONFIG):
@@ -362,6 +472,91 @@ def build_active_frames(rgb):
     return frames
 
 
+def set_toml_string(section, key, value):
+    """Set `key = "<value>"` under `[section]` in config.toml (section-scoped;
+    appends the section if absent). A daemon restart applies it."""
+    try:
+        lines = open(DAEMON_CONFIG).read().splitlines(keepends=True)
+    except OSError:
+        return False
+    in_sec, done = False, False
+    for i, ln in enumerate(lines):
+        s = ln.split("#", 1)[0].strip()
+        if s.startswith("[") and s.endswith("]"):
+            in_sec = s == f"[{section}]"
+            continue
+        if in_sec and re.match(re.escape(key) + r'\s*=', s):
+            indent = re.match(r'(\s*)', ln).group(1)
+            lines[i] = f'{indent}{key} = "{value}"\n'
+            done = True
+            break
+    if not done:
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
+        lines.append(f'\n[{section}]\n{key} = "{value}"\n')
+    try:
+        with open(DAEMON_CONFIG, "w") as fh:
+            fh.writelines(lines)
+    except OSError:
+        return False
+    return True
+
+
+def set_cfg_string(var, value, path):
+    """Set `VAR="value"` in a config.sh file (replacing the whole matching line,
+    appending if absent). Used for the overlay's SPEAKER setting."""
+    try:
+        lines = open(path).read().splitlines(keepends=True)
+    except OSError:
+        return False
+    pat = re.compile(r'^\s*' + re.escape(var) + r'\s*=.*$')
+    done = False
+    for i, ln in enumerate(lines):
+        if pat.match(ln):
+            lines[i] = f'{var}="{value}"\n'
+            done = True
+            break
+    if not done:
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
+        lines.append(f'{var}="{value}"\n')
+    try:
+        with open(path, "w") as fh:
+            fh.writelines(lines)
+    except OSError:
+        return False
+    return True
+
+
+def list_audio_devices(kind):
+    """Parse `pactl list <sinks|sources>` into [(name, description), …].
+    Monitor sources are excluded."""
+    try:
+        raw = subprocess.run(["pactl", "list", kind], capture_output=True,
+                             text=True, timeout=4).stdout
+    except Exception:
+        return []
+    out, name = [], None
+    for line in raw.splitlines():
+        s = line.strip()
+        if s.startswith("Name:"):
+            name = s.split(":", 1)[1].strip()
+        elif s.startswith("Description:") and name is not None:
+            out.append((name, s.split(":", 1)[1].strip() or name))
+            name = None
+    if kind == "sources":
+        out = [(n, d) for n, d in out if not n.endswith(".monitor")]
+    return out
+
+
+def current_speaker():
+    return cfg_value("SPEAKER", "auto", OVERLAY_CONFIG) or "auto"
+
+
+def current_mic():
+    return _toml_section_value("audio", "device") or "default"
+
+
 class Tray:
     def __init__(self, loop):
         self.loop = loop
@@ -379,6 +574,7 @@ class Tray:
         self._recording = False
         self._vox_state = ""
         self._frame = 0
+        self._icon_mode = "idle"   # idle | pulse (dictation) | meeting
         self.active_frames = []
         self.indicator = read_flag(
             "TRAY_RECORDING_INDICATOR", TRAY_CONFIG) is not False
@@ -386,6 +582,36 @@ class Tray:
             self.active_frames = build_active_frames(active_rgb())
         except Exception:
             self.active_frames = []
+
+        # Meeting mode (continuous meeting transcription). The tray polls
+        # `voxtype meeting status` to drive the controls and an in-progress cue.
+        self.meeting_controls = read_flag(
+            "TRAY_MEETING_CONTROLS", TRAY_CONFIG) is not False
+        self.meeting_indicator = read_flag(
+            "TRAY_MEETING_INDICATOR", TRAY_CONFIG) is not False
+        self._meeting_state = "none"   # none | recording | paused
+        self._meeting_id = None
+        self._recent = []              # cached `meeting list`, refreshed on open
+        self._dyn = {}                 # dynamic recent-meeting row id -> (act, id)
+
+        # Click bindings. The SNI *host* always owns right-click → menu, so the
+        # item can only bind left and middle. Left-click is either "menu" (set
+        # ItemIsMenu=true so the host pops the menu on primary click) or an
+        # action; middle-click is always an action. Values: a keyword (menu,
+        # none, logs, settings, start, stop, restart, toggle, record, meeting)
+        # or any shell command.
+        self.left_action = (cfg_value("TRAY_LEFT_CLICK", "menu", TRAY_CONFIG)
+                            or "menu").strip()
+        self.middle_action = (cfg_value("TRAY_MIDDLE_CLICK", "logs", TRAY_CONFIG)
+                              or "logs").strip()
+        self.item_is_menu = self.left_action.lower() == "menu"
+
+        # Audio device pickers: caches refreshed when the menu opens, plus the
+        # id→device-name maps rebuilt on each menu_tree().
+        self._sinks = []        # [(name, description)] output devices
+        self._sources = []      # [(name, description)] input devices
+        self._spk_map = {}      # menu id -> sink name (or "auto")
+        self._mic_map = {}      # menu id -> source name (or "default")
 
         self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
 
@@ -417,12 +643,61 @@ class Tray:
     # ---- status polling ----
     def poll(self):
         st, eng = active_state(), current_engine()
-        if st != self.state or eng != self.engine:
-            self.state, self.engine = st, eng
+        mstate, mid = self.read_meeting_status()
+        changed = (st != self.state or eng != self.engine
+                   or mstate != self._meeting_state)
+        self.state, self.engine = st, eng
+        self._meeting_state, self._meeting_id = mstate, mid
+        if changed:
             self.bump_layout()
             self.bus.emit_signal(None, SNI_PATH, "org.kde.StatusNotifierItem",
                                  "NewToolTip", None)
         return True
+
+    def read_meeting_status(self):
+        """Return (state, id): state in {none, recording, paused}."""
+        if not self.meeting_controls:
+            return ("none", None)
+        try:
+            out = subprocess.run(["voxtype", "meeting", "status"],
+                                 capture_output=True, text=True,
+                                 timeout=4).stdout
+        except Exception:
+            return ("none", None)
+        m = re.search(r'Meeting Status:\s*(\w+)', out)
+        state = m.group(1).lower() if m else "none"
+        if state not in ("recording", "paused"):
+            state = "none"
+        mid = re.search(r'Meeting ID:\s*(\S+)', out)
+        return (state, mid.group(1) if mid else None)
+
+    def fetch_recent(self, limit=5):
+        """Parse `voxtype meeting list` into [{title, id, date}, …]."""
+        out = ""
+        try:
+            out = subprocess.run(["voxtype", "meeting", "list", "-l", str(limit)],
+                                 capture_output=True, text=True,
+                                 timeout=4).stdout
+        except Exception:
+            return []
+        res, cur = [], None
+        for line in out.splitlines():
+            if not line.strip():
+                continue
+            if re.match(r'^\S', line):
+                t = line.strip()
+                if t == "Recent Meetings" or set(t) <= set("="):
+                    continue
+                cur = {"title": t, "id": None, "date": ""}
+                res.append(cur)
+            elif cur is not None:
+                m = re.match(r'\s*ID:\s*(\S+)', line)
+                if m:
+                    cur["id"] = m.group(1)
+                d = re.match(r'\s*Date:\s*(.+)', line)
+                if d:
+                    cur["date"] = d.group(1).strip()
+        return [r for r in res if r["id"]][:limit]
 
     def bump_layout(self):
         self.revision += 1
@@ -447,34 +722,49 @@ class Tray:
         self.bus.emit_signal(None, SNI_PATH, "org.kde.StatusNotifierItem",
                              "NewToolTip", None)
 
+    def _set_idle_icon(self):
+        self._icon_mode = "idle"
+        self._recording, self._vox_state, self._frame = False, "", 0
+        self.pixmap = self.idle_pixmap
+        self._new_icon()
+        self._new_tooltip()
+
     def _indicator_tick(self):
         if not self.indicator:
-            if self._recording:        # was animating, now disabled → reset
-                self._recording, self._frame = False, 0
-                self.pixmap = self.idle_pixmap
-                self._new_icon()
-                self._new_tooltip()
+            if self._icon_mode != "idle":
+                self._set_idle_icon()
             return True
         st = self._read_vox_state()
         if st in INDICATOR_STATES:
+            # Dictation in progress → animated pulse (short bursts).
             self._frame = (self._frame + 1) % len(self.active_frames)
             self.pixmap = self.active_frames[self._frame]
             self._new_icon()
-            if not self._recording or st != self._vox_state:
-                self._recording, self._vox_state = True, st
+            if self._icon_mode != "pulse" or st != self._vox_state:
+                self._icon_mode, self._recording, self._vox_state = \
+                    "pulse", True, st
                 self._new_tooltip()
-        elif self._recording:
-            # recording/transcribing just ended → back to the idle icon
-            self._recording, self._vox_state, self._frame = False, st, 0
-            self.pixmap = self.idle_pixmap
-            self._new_icon()
-            self._new_tooltip()
+        elif (self.meeting_indicator and self._meeting_state == "recording"
+              and self.active_frames):
+            # Meeting in progress → steady tinted icon (no pulse; meetings run
+            # long, so a constant glow is the calmer cue).
+            if self._icon_mode != "meeting":
+                self._icon_mode, self._recording = "meeting", False
+                self.pixmap = self.active_frames[0]
+                self._new_icon()
+                self._new_tooltip()
+        elif self._icon_mode != "idle":
+            self._set_idle_icon()
         return True
 
     def tooltip_desc(self):
-        if self._recording:
+        if self._icon_mode == "pulse":
             return ("Transcribing…" if self._vox_state == "transcribing"
                     else "Recording…")
+        if self._meeting_state == "recording":
+            return "Meeting recording…"
+        if self._meeting_state == "paused":
+            return "Meeting paused"
         label, _ = STATES.get(self.state, (self.state.capitalize(), ""))
         return f"{label}  ·  engine: {self.engine}"
 
@@ -482,6 +772,81 @@ class Tray:
     @staticmethod
     def _header(item_id, text):
         return {"id": item_id, "label": text, "enabled": False, "header": True}
+
+    def _meeting_section(self):
+        """The Meeting block: status, start/pause/resume/stop, recent meetings
+        with per-meeting actions, plus folder/settings. Returns a flat list."""
+        items = [{"id": 203, "sep": True}, self._header(ID_HDR_MEETING, "Meeting")]
+
+        if not meeting_enabled_in_config():
+            items += [
+                {"id": ID_MTG_STATUS, "label": "   ○  Disabled in config",
+                 "enabled": False},
+                {"id": ID_MTG_ENABLE, "label": "Enable meeting mode",
+                 "enabled": True},
+            ]
+            return items
+
+        ms = self._meeting_state
+        dot = {"recording": "●", "paused": "⏸"}.get(ms, "○")
+        word = {"recording": "Recording", "paused": "Paused"}.get(ms, "Idle")
+        items.append({"id": ID_MTG_STATUS, "label": f"   {dot}  {word}",
+                      "enabled": False})
+
+        if ms == "none":
+            items += [
+                {"id": ID_MTG_START, "label": "Start meeting", "enabled": True},
+                {"id": ID_MTG_START_ML,
+                 "label": "Start meeting (ML diarization)", "enabled": True},
+                {"id": ID_MTG_START_TITLED, "label": "Start meeting (titled…)",
+                 "enabled": True},
+            ]
+        elif ms == "recording":
+            items += [
+                {"id": ID_MTG_PAUSE, "label": "Pause", "enabled": True},
+                {"id": ID_MTG_STOP, "label": "Stop meeting", "enabled": True},
+            ]
+        else:  # paused
+            items += [
+                {"id": ID_MTG_RESUME, "label": "Resume", "enabled": True},
+                {"id": ID_MTG_STOP, "label": "Stop meeting", "enabled": True},
+            ]
+
+        # Recent meetings → submenu, each with per-meeting actions.
+        self._dyn = {}
+        recent = self._recent or []
+        if recent:
+            kids = []
+            for s, mtg in enumerate(recent):
+                base = ID_MTG_DYN_BASE + s * 10
+                acts = [
+                    (base + 1, "Show details", "show"),
+                    (base + 2, "Copy transcript", "copy"),
+                    (base + 3, "Save transcript…", "save"),
+                    (base + 4, "Summarize (AI)", "summarize"),
+                    (base + 5, "Delete", "delete"),
+                ]
+                for aid, _lbl, act in acts:
+                    self._dyn[aid] = (act, mtg["id"])
+                title = mtg["title"][:32] or mtg["id"][:8]
+                label = title + (f"   ·  {mtg['date']}" if mtg["date"] else "")
+                kids.append({
+                    "id": base, "label": label,
+                    "children": [{"id": aid, "label": lbl, "enabled": True}
+                                 for aid, lbl, _a in acts]})
+            recent_kids = kids
+        else:
+            recent_kids = [{"id": ID_MTG_RECENT_EMPTY,
+                            "label": "   (no meetings yet)", "enabled": False}]
+        items.append({"id": ID_MTG_RECENT, "label": "Recent meetings",
+                      "children": recent_kids})
+        items += [
+            {"id": ID_MTG_OPEN_DIR, "label": "Open meetings folder",
+             "enabled": True},
+            {"id": ID_MTG_SETTINGS, "label": "Meeting settings…",
+             "enabled": True},
+        ]
+        return items
 
     def menu_tree(self):
         st = self.state
@@ -503,6 +868,23 @@ class Tray:
             {"id": ID_SETTINGS, "label": "Settings…", "enabled": True},
             {"id": ID_LOGS, "label": "View Logs", "enabled": True},
         ]
+        out_mode = current_output_mode()
+        items.append({"id": ID_OUT_MENU, "label": "Output", "children": [
+            {"id": oid, "label": lbl, "radio": out_mode == val}
+            for oid, val, lbl in OUTPUT_MODES]})
+
+        # Microphone (input) — VoxType [audio] device; daemon restart to apply.
+        mic = current_mic()
+        self._mic_map = {ID_MIC_BASE: "default"}
+        mic_kids = [{"id": ID_MIC_BASE, "label": "Default (system)",
+                     "radio": mic == "default"}]
+        for i, (name, desc) in enumerate(self._sources):
+            mid = ID_MIC_BASE + 1 + i
+            self._mic_map[mid] = name
+            mic_kids.append({"id": mid, "label": desc[:40], "radio": mic == name})
+        items.append({"id": ID_MIC_MENU, "label": "Microphone",
+                      "children": mic_kids})
+
         if self.has_engine_scripts:
             items += [
                 {"id": ID_WHISPER,
@@ -512,6 +894,10 @@ class Tray:
                  "label": ("● " if eng == "parakeet" else "   ")
                  + "Use Parakeet (CPU)", "enabled": eng != "parakeet"},
             ]
+
+        # ── Meeting ── (continuous meeting transcription)
+        if self.meeting_controls:
+            items += self._meeting_section()
 
         # ── Tray ──
         items += [
@@ -536,6 +922,20 @@ class Tray:
                 cur = read_flag(var)
                 items.append({"id": ID_FLAG_BASE + n, "label": "   " + lbl,
                               "checked": bool(cur), "enabled": cur is not None})
+
+            # Beep/duck output device (overlay SPEAKER); live, no restart.
+            spk = current_speaker()
+            self._spk_map = {ID_SPK_BASE: "auto"}
+            spk_kids = [{"id": ID_SPK_BASE, "label": "Auto (follow default)",
+                         "radio": spk == "auto"}]
+            for i, (name, desc) in enumerate(self._sinks):
+                sid = ID_SPK_BASE + 1 + i
+                self._spk_map[sid] = name
+                spk_kids.append({"id": sid, "label": desc[:40],
+                                 "radio": spk == name})
+            items.append({"id": ID_SPK_MENU, "label": "Beep/duck output",
+                          "children": spk_kids})
+
             items.append({"id": ID_EDITCFG, "label": "Edit overlay settings…",
                           "enabled": True})
 
@@ -567,6 +967,9 @@ class Tray:
         if "checked" in it:
             props["toggle-type"] = GLib.Variant("s", "checkmark")
             props["toggle-state"] = GLib.Variant("i", 1 if it["checked"] else 0)
+        elif "radio" in it:
+            props["toggle-type"] = GLib.Variant("s", "radio")
+            props["toggle-state"] = GLib.Variant("i", 1 if it["radio"] else 0)
         if it.get("children"):
             props["children-display"] = GLib.Variant("s", "submenu")
         return props
@@ -615,12 +1018,142 @@ class Tray:
         editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "nano"
         run_in_terminal(f"{editor} {path}", wm_class="voxtype")
 
+    def meeting_export_dir(self):
+        d = cfg_value("TRAY_MEETING_EXPORT_DIR", None, TRAY_CONFIG)
+        return os.path.expanduser(d) if d else f"{HOME}/Documents"
+
+    def _meeting_action(self, act, mid):
+        """Per-meeting action from the Recent-meetings submenu."""
+        if act == "show":
+            run_in_terminal(
+                f"voxtype meeting show {mid}; echo; "
+                "read -n1 -rsp 'Press any key to close…'", wm_class="voxtype")
+        elif act == "copy":
+            copier = ("wl-copy" if shutil.which("wl-copy")
+                      else "xclip -selection clipboard"
+                      if shutil.which("xclip") else None)
+            if not copier:
+                self.notify("No clipboard tool (install wl-clipboard or xclip)")
+                return
+            subprocess.Popen(
+                ["bash", "-lc",
+                 f"voxtype meeting export {mid} -f markdown --speakers "
+                 f"--timestamps | {copier}"], start_new_session=True)
+            self.notify("Transcript copied to clipboard")
+        elif act == "save":
+            d = self.meeting_export_dir()
+            out = f"{d}/voxtype-meeting-{mid}.md"
+            subprocess.Popen(
+                ["bash", "-lc",
+                 f'mkdir -p "{d}" && voxtype meeting export {mid} -f markdown '
+                 f'--speakers --timestamps --metadata -o "{out}"'],
+                start_new_session=True)
+            self.notify(f"Saving transcript to {out}")
+        elif act == "summarize":
+            run_in_terminal(
+                f"voxtype meeting summarize {mid}; echo; "
+                "read -n1 -rsp 'Press any key to close…'", wm_class="voxtype")
+        elif act == "delete":
+            subprocess.run(["voxtype", "meeting", "delete", mid, "-f"],
+                           capture_output=True)
+            self._recent = self.fetch_recent()
+            self.notify("Meeting deleted")
+            self.bump_layout()
+
+    def dispatch_meeting(self, item_id):
+        """Top-level Meeting-section actions. Returns True if handled."""
+        if ID_MTG_DYN_BASE <= item_id < ID_SPK_BASE:
+            self.menu_tree()                 # ensure self._dyn is current
+            entry = self._dyn.get(item_id)
+            if entry:
+                self._meeting_action(*entry)
+            return True
+        if item_id == ID_MTG_ENABLE:
+            if set_meeting_enabled(True):
+                sysctl("restart", UNIT)
+                self.notify("Meeting mode enabled — restarting VoxType…")
+                GLib.timeout_add(1500, self.poll)
+                self.bump_layout()
+            return True
+        if item_id == ID_MTG_START:
+            subprocess.run(["voxtype", "meeting", "start"], capture_output=True)
+            self.notify("Meeting started")
+        elif item_id == ID_MTG_START_ML:
+            subprocess.run(["voxtype", "meeting", "start", "--diarization", "ml"],
+                           capture_output=True)
+            self.notify("Meeting started (ML diarization)")
+        elif item_id == ID_MTG_START_TITLED:
+            run_in_terminal(
+                "read -rp 'Meeting title: ' t && "
+                'voxtype meeting start --title "$t"', wm_class="voxtype")
+        elif item_id == ID_MTG_PAUSE:
+            subprocess.run(["voxtype", "meeting", "pause"], capture_output=True)
+            self.notify("Meeting paused")
+        elif item_id == ID_MTG_RESUME:
+            subprocess.run(["voxtype", "meeting", "resume"], capture_output=True)
+            self.notify("Meeting resumed")
+        elif item_id == ID_MTG_STOP:
+            subprocess.run(["voxtype", "meeting", "stop"], capture_output=True)
+            self._recent = self.fetch_recent()
+            self.notify("Meeting stopped")
+        elif item_id == ID_MTG_OPEN_DIR:
+            subprocess.Popen(["xdg-open", meetings_dir()],
+                             start_new_session=True)
+            return True
+        elif item_id == ID_MTG_SETTINGS:
+            self._edit_config(DAEMON_CONFIG)
+            return True
+        else:
+            return False
+        GLib.timeout_add(700, self.poll)     # reflect new meeting state quickly
+        return True
+
     def dispatch(self, item_id):
         if DEBUG:
             with open(DEBUG, "a") as fh:
                 fh.write(f"{item_id}\n")
             if item_id == ID_QUIT:
                 self.loop.quit()
+            return
+
+        if (ID_MTG_DYN_BASE <= item_id < ID_SPK_BASE
+                or ID_MTG_STATUS <= item_id <= ID_MTG_ENABLE):
+            if self.dispatch_meeting(item_id):
+                return
+
+        # --- Output mode (where transcribed text lands) ---
+        out_map = {oid: val for oid, val, _lbl in OUTPUT_MODES}
+        if item_id in out_map:
+            mode = out_map[item_id]
+            if current_output_mode() != mode and set_output_mode(mode):
+                sysctl("restart", UNIT)
+                self.notify(f"Output → {mode} (restarting VoxType…)")
+                GLib.timeout_add(1500, self.poll)
+            self.bump_layout()
+            return
+
+        # --- Beep/duck output device (overlay SPEAKER; live, no restart) ---
+        if ID_SPK_BASE <= item_id < ID_MIC_BASE:
+            self.menu_tree()                 # ensure self._spk_map is current
+            name = self._spk_map.get(item_id)
+            if name and set_cfg_string("SPEAKER", name, OVERLAY_CONFIG):
+                self.notify("Beep/duck output → "
+                            + ("auto" if name == "auto" else name.split('.')[-1]))
+                self.bump_layout()
+            return
+
+        # --- Microphone (VoxType [audio] device; restarts the daemon) ---
+        if ID_MIC_BASE <= item_id < ID_MIC_BASE + 50:
+            self.menu_tree()                 # ensure self._mic_map is current
+            name = self._mic_map.get(item_id)
+            if name and current_mic() != name and set_toml_string(
+                    "audio", "device", name):
+                sysctl("restart", UNIT)
+                self.notify("Microphone → "
+                            + ("default" if name == "default"
+                               else name.split('.')[-1]) + " (restarting…)")
+                GLib.timeout_add(1500, self.poll)
+            self.bump_layout()
             return
 
         # --- UI/Audio per-feature toggles ---
@@ -692,12 +1225,38 @@ class Tray:
             return
         GLib.timeout_add(900, self.poll)
 
+    def run_click_action(self, action):
+        """Run a configured click binding (keyword or shell command)."""
+        a = (action or "").strip()
+        low = a.lower()
+        if low in ("", "menu", "none"):
+            return
+        simple = {"logs": ID_LOGS, "settings": ID_SETTINGS, "start": ID_START,
+                  "stop": ID_STOP, "restart": ID_RESTART}
+        if low in simple:
+            self.dispatch(simple[low])
+        elif low == "toggle":
+            self.dispatch(ID_STOP if self.state == "active" else ID_START)
+        elif low == "record":
+            subprocess.run(["voxtype", "record", "toggle"], capture_output=True)
+        elif low == "meeting":
+            if not meeting_enabled_in_config():
+                self.notify("Meeting mode is disabled in config")
+            else:
+                self.dispatch_meeting(ID_MTG_STOP if self._meeting_state != "none"
+                                      else ID_MTG_START)
+        else:                                    # any other value → shell command
+            subprocess.Popen(["bash", "-lc", a], start_new_session=True)
+
     # ---- SNI handlers ----
     def sni_method(self, conn, sender, path, iface, method, params, inv):
-        # Left-click (Activate) intentionally does nothing — use right-click for
-        # the menu. Middle-click still opens logs.
-        if method == "SecondaryActivate":
-            self.dispatch(ID_LOGS)
+        # Left-click → Activate (only sent by hosts when ItemIsMenu is false;
+        # when it's true the host pops the menu itself). Middle-click →
+        # SecondaryActivate. Right-click → the host shows our Menu directly.
+        if method == "Activate":
+            self.run_click_action(self.left_action)
+        elif method == "SecondaryActivate":
+            self.run_click_action(self.middle_action)
         inv.return_value(None)
 
     def sni_get_prop(self, conn, sender, path, iface, prop):
@@ -720,7 +1279,7 @@ class Tray:
             return GLib.Variant("(sa(iiay)ss)",
                                 ("", [], "VoxType", self.tooltip_desc()))
         if prop == "ItemIsMenu":
-            return GLib.Variant("b", False)
+            return GLib.Variant("b", self.item_is_menu)
         if prop == "Menu":
             return GLib.Variant("o", MENU_PATH)
         return None
@@ -770,11 +1329,26 @@ class Tray:
 
     def refresh_before_show(self):
         st, eng = active_state(), current_engine()
-        if st != self.state or eng != self.engine:
-            self.state, self.engine = st, eng
+        changed = st != self.state or eng != self.engine
+        self.state, self.engine = st, eng
+        if self.meeting_controls:
+            mstate, mid = self.read_meeting_status()
+            if mstate != self._meeting_state:
+                changed = True
+            self._meeting_state, self._meeting_id = mstate, mid
+            # Recent list is cheap-ish; refresh it whenever the menu opens so
+            # the submenu reflects new/stopped/deleted meetings.
+            self._recent = self.fetch_recent()
+            changed = True
+        # Refresh audio device lists so the pickers reflect plugged/unplugged
+        # headsets etc. (mic always; sinks only when the overlay is installed).
+        self._sources = list_audio_devices("sources")
+        if overlay_config_exists():
+            self._sinks = list_audio_devices("sinks")
+        changed = True
+        if changed:
             self.revision += 1
-            return True
-        return False
+        return changed
 
     def menu_get_prop(self, conn, sender, path, iface, prop):
         if prop == "Version":
